@@ -42,7 +42,11 @@
 #   5_regression_models.xlsx          Table 2 ("insecured"), Supplementary
 #                                     Table 3 ("vif"), Supplementary Table 4
 #                                     ("or_insecured"), 2020 robustness checks
-#   6_predicted_probability.png       Predicted probabilities (not in paper)
+#                                     ("secondary_check", "composition"),
+#                                     seven-item outcome ("insecured_7items"),
+#                                     predicted probabilities
+#                                     ("predicted_prob", "urban_rural_diff")
+#   6_predicted_probability.png       Figure 3
 #
 # CONTENTS
 # 1. Setup, packages, and global settings
@@ -81,6 +85,7 @@ pacman::p_load(
     ragg, # PNG device with custom fonts
     lme4, # Required by mice
     mice, # Imputation of missing income
+    mitools, # Pooling estimates across imputed datasets
     car, # Variance inflation factors
     conflicted # Function conflict resolution
 )
@@ -806,13 +811,31 @@ ggsave(
 # 7. Regression models
 # ------------------------------------------------------------------------------
 
-# Impute missing income quintiles (ordered logit, single imputation); used in
-# Model 3 only
+# Robustness outcome: at least one of the seven items available in every year.
+# FAO excluded FEWFOOD from the 2023 indicator after its validation process, so
+# the 2023 release has no FEWFOOD responses and the main outcome ("insecured")
+# counts seven items in 2023 and eight in the other years
+items_7 <- setdiff(items, "fewfood")
+data <- data |>
+    mutate(
+        n_items_7 = rowSums(!is.na(pick(all_of(items_7)))),
+        insecured_7 = case_when(
+            n_items_7 == 0 ~ NA_real_,
+            rowSums(pick(all_of(items_7)), na.rm = TRUE) > 0 ~ 1,
+            TRUE ~ 0
+        )
+    ) |>
+    select(-n_items_7)
+
+# Impute missing income quintiles (ordered logit, 25 imputations); used in
+# Model 3 only. Income was not collected in 2020, so year enters the
+# imputation model as a linear term (year is numeric in "data") rather than
+# as year dummies, which cannot be estimated for 2020. FEWFOOD is left out
+# because it is missing for all 2023 respondents
 meth <- c("income" = "polr")
 forms <- list(
     income = income ~ worried +
         healthy +
-        fewfood +
         skipped +
         ateless +
         runout +
@@ -826,8 +849,7 @@ forms <- list(
         area +
         gender
 )
-imp <- mice(data, method = meth, formulas = forms, m = 1, seed = 123)
-data$income_imp <- complete(imp)$income
+imp <- mice(data, method = meth, formulas = forms, m = 25, seed = 123)
 
 
 # Survey design: weights only (no strata or PSU in the public data)
@@ -835,6 +857,18 @@ design <- svydesign(
     ids = ~1,
     weights = ~wt,
     data = mutate(data, year = factor(year))
+)
+
+# Same design for each of the 25 completed (imputed) datasets
+design_imp <- svydesign(
+    ids = ~1,
+    weights = ~wt,
+    data = imputationList(
+        map(
+            seq_len(imp$m),
+            ~ mutate(complete(imp, .x), year = factor(year))
+        )
+    )
 )
 
 # Base specification (Model 2)
@@ -849,11 +883,13 @@ formula <- insecured ~ area +
 # Fit the five specifications (logit, quasibinomial):
 #   Model 1: area, year, and area-by-year interactions
 #   Model 2: Model 1 + age group, gender, household size, education
-#   Model 3: Model 2 + income quintile (imputed where missing)
+#   Model 3: Model 2 + income quintile (imputed where missing), fitted on each
+#            of the 25 imputed datasets and pooled with Rubin's rules
 #   Model 4: Model 2 + income quintile (observed only)
 #   Model 5: Model 2 excluding 2020 (phone survey)
 fit_models <- function(y) {
     f <- update(formula, as.formula(paste(y, "~ .")))
+    f_3 <- update(f, . ~ . + income)
     list(
         model_1 = svyglm(
             update(f, . ~ area * year + area + year),
@@ -865,10 +901,9 @@ fit_models <- function(y) {
             design = design,
             family = quasibinomial()
         ),
-        model_3 = svyglm(
-            update(f, . ~ . + income),
-            design = update(design, income = income_imp),
-            family = quasibinomial()
+        model_3 = with(
+            design_imp,
+            svyglm(f_3, family = quasibinomial())
         ),
         model_4 = svyglm(
             update(f, . ~ . + income),
@@ -885,30 +920,96 @@ fit_models <- function(y) {
 }
 
 models <- fit_models("insecured")
+models_7 <- fit_models("insecured_7")
 
-# make_table(): coefficients as log-odds (SE) with stars (*** p<=0.01,
-# ** p<=0.05, * p<=0.1), followed by N, Wald F, Nagelkerke pseudo-R2, AIC,
-# and the joint test of the area-by-year terms (Table 2)
+# is_pooled(): TRUE for Model 3, which is a list of 25 svyglm fits (one per
+# imputed dataset) rather than a single svyglm fit
+is_pooled <- function(m) {
+    !inherits(m, "svyglm")
+}
+
+# tidy_model(): coefficients in the format of broom::tidy(). For Model 3 the
+# estimates and standard errors are pooled with Rubin's rules (MIcombine)
+tidy_model <- function(m, conf.int = FALSE, exponentiate = FALSE) {
+    if (!is_pooled(m)) {
+        return(tidy(m, conf.int = conf.int, exponentiate = exponentiate))
+    }
+    pooled <- MIcombine(m)
+    est <- coef(pooled)
+    se <- sqrt(diag(vcov(pooled)))
+    q <- qt(0.975, pooled$df)
+    out <- tibble(
+        term = names(est),
+        estimate = est,
+        std.error = se,
+        statistic = est / se,
+        p.value = 2 * pt(-abs(est / se), pooled$df),
+        conf.low = est - q * se,
+        conf.high = est + q * se
+    )
+    if (exponentiate) {
+        out <- mutate(out, across(c(estimate, conf.low, conf.high), exp))
+    }
+    if (!conf.int) {
+        out <- select(out, -conf.low, -conf.high)
+    }
+    out
+}
+
+# fit_stats(): Wald F of all model terms, Nagelkerke pseudo-R2, AIC, and the
+# joint F test of the area-by-year terms. For Model 3 these are averaged over
+# the 25 imputed datasets, and the p-value kept is the largest of the 25
+fit_stats <- function(m, joint) {
+    one_fit <- function(x) {
+        wald <- regTermTest(x, update(x[["formula"]], NULL ~ .))
+        jt <- regTermTest(x, joint)
+        tibble(
+            n = nobs(x),
+            wald_f = as.numeric(wald$Ftest),
+            wald_p = as.numeric(wald$p),
+            r2 = psrsq(x, method = "Nagelkerke"),
+            aic = AIC(x)[["AIC"]],
+            joint_f = as.numeric(jt$Ftest),
+            joint_p = as.numeric(jt$p)
+        )
+    }
+    if (!is_pooled(m)) {
+        return(one_fit(m))
+    }
+    map_dfr(m, one_fit) |>
+        summarise(
+            n = first(n),
+            across(c(wald_f, r2, aic, joint_f), mean),
+            across(c(wald_p, joint_p), max)
+        )
+}
+
+# stars(): *** p<=0.01, ** p<=0.05, * p<=0.1
+stars <- function(p) {
+    case_when(
+        p <= 0.01 ~ "***",
+        p <= 0.05 ~ "**",
+        p <= 0.1 ~ "*",
+        TRUE ~ ""
+    )
+}
+
+# make_table(): coefficients as log-odds (SE) with stars, followed by N, Wald
+# F, Nagelkerke pseudo-R2, AIC, and the joint test of the area-by-year terms
+# (Table 2)
 make_table <- function(models, joint = ~ area:year) {
     models_coef <- imap_dfr(
         models,
         ~ {
-            tidy(.x) |>
+            tidy_model(.x) |>
                 mutate(model = .y)
         }
     ) |>
         mutate(
-            OR = sprintf("%.02f", exp(estimate)),
-            star = case_when(
-                p.value <= 0.01 ~ "***",
-                p.value <= 0.05 ~ "**",
-                p.value <= 0.1 ~ "*",
-                TRUE ~ ""
-            ),
             estimate = sprintf(
                 "%.02f%s (%.02f)",
                 round(estimate, 2) + 0,
-                star,
+                stars(p.value),
                 std.error
             )
         ) |>
@@ -919,67 +1020,25 @@ make_table <- function(models, joint = ~ area:year) {
             names_from = model
         )
 
-    # Number of observations
-    models_nobs <- imap_dfr(models, ~ as.character(nobs(.x))) |>
-        mutate(term = "Observations")
-
-    # Wald F test of all model terms
-    models_wald <- imap_dfr(
+    models_gof <- imap_dfr(
         models,
-        ~ {
-            res <- regTermTest(
-                .x,
-                update(.x[["formula"]], NULL ~ .)
-            )
-            tibble(
-                name = .y,
-                value = as.numeric(res$Ftest),
-                p = as.numeric(res$p)
-            )
-        }
+        ~ fit_stats(.x, joint) |>
+            mutate(name = .y)
     ) |>
-        mutate(
-            star = case_when(
-                p <= 0.01 ~ "***",
-                p <= 0.05 ~ "**",
-                p <= 0.1 ~ "*",
-                TRUE ~ ""
-            ),
-            value = sprintf("%.02f%s", value, star),
-            term = "Wald F"
+        transmute(
+            name,
+            Observations = as.character(n),
+            `Wald F` = sprintf("%.02f%s", wald_f, stars(wald_p)),
+            `Nagelkerke pseudo-R2` = sprintf("%.3f", r2),
+            AIC = sprintf("%.0f", aic),
+            `Joint test of urban x year terms (F)` = sprintf(
+                "%.2f%s",
+                joint_f,
+                stars(joint_p)
+            )
         ) |>
-        select(term, name, value) |>
-        pivot_wider(id_cols = term)
-
-    # Pseudo-R2, AIC, and joint test of the interaction terms
-    models_fit <- imap_dfr(
-        models,
-        ~ {
-            r <- regTermTest(.x, joint)
-            tibble(
-                name = .y,
-                `Nagelkerke pseudo-R2` = sprintf(
-                    "%.3f",
-                    psrsq(.x, method = "Nagelkerke")
-                ),
-                AIC = sprintf("%.0f", AIC(.x)[["AIC"]]),
-                `Joint test of urban x year terms (F)` = sprintf(
-                    "%.2f%s",
-                    as.numeric(r$Ftest),
-                    case_when(
-                        as.numeric(r$p) <= 0.01 ~ "***",
-                        as.numeric(r$p) <= 0.05 ~ "**",
-                        as.numeric(r$p) <= 0.1 ~ "*",
-                        TRUE ~ ""
-                    )
-                )
-            )
-        }
-    ) |>
         pivot_longer(-name, names_to = "term") |>
         pivot_wider(id_cols = term)
-
-    models_gof <- bind_rows(models_nobs, models_wald, models_fit)
 
     bind_rows(models_coef, models_gof) |>
         select(term, all_of(names(models)))
@@ -989,7 +1048,7 @@ make_table <- function(models, joint = ~ area:year) {
 make_or <- function(models) {
     imap_dfr(
         models,
-        ~ tidy(.x, conf.int = TRUE, exponentiate = TRUE) |>
+        ~ tidy_model(.x, conf.int = TRUE, exponentiate = TRUE) |>
             mutate(model = .y)
     ) |>
         mutate(
@@ -1041,13 +1100,53 @@ vif_tbl <- car::vif(
     as.data.frame() |>
     rownames_to_column("term")
 
+# Adjusted predicted probability of food insecurity by area and year (Model
+# 2): within each survey year, every respondent is set to rural and then to
+# urban, and the predictions are averaged with the sampling weights. 95% CIs
+# use the delta method with the design-based covariance matrix. newdata is
+# the Model 2 estimation sample, which carries the weight column
+pred_newdata <- models$model_2$survey.design$variables
+pred_area_year <- avg_predictions(
+    models$model_2,
+    newdata = pred_newdata,
+    variables = list(area = c("Rural", "Urban")),
+    by = c("year", "area"),
+    wts = "wt"
+)
+
+# Urban minus rural difference in the adjusted probability, by year. Each
+# year is computed on its own respondents, which is the same as by = "year"
+# but gives one row per year in every marginaleffects version
+diff_area_year <- map_dfr(
+    levels(pred_newdata$year),
+    ~ avg_comparisons(
+        models$model_2,
+        newdata = filter(pred_newdata, year == .x),
+        variables = list(area = c("Rural", "Urban")),
+        wts = "wt"
+    ) |>
+        as.data.frame() |>
+        mutate(year = .x, .before = 1)
+)
+
 # Export regression results
 tables <- list(
     insecured = make_table(models),
     or_insecured = make_or(models),
+    insecured_7items = make_table(models_7),
     secondary_check = make_table(models_secondary),
     composition = as.data.frame(comp_2020),
-    vif = vif_tbl
+    vif = vif_tbl,
+    predicted_prob = as.data.frame(pred_area_year) |>
+        select(any_of(c(
+            "year", "area", "estimate", "std.error",
+            "conf.low", "conf.high"
+        ))),
+    urban_rural_diff = as.data.frame(diff_area_year) |>
+        select(any_of(c(
+            "year", "contrast", "estimate", "std.error",
+            "p.value", "conf.low", "conf.high"
+        )))
 )
 
 wb <- wb_workbook()
@@ -1057,60 +1156,39 @@ for (nm in names(tables)) {
 wb_save(wb, models_xlsx)
 
 
-# Predicted probability of food insecurity by area and year, one panel per
-# model
-predict_plts <- imap(
-    models,
-    ~ {
-        pred_data <- plot_predictions(
-            .x,
-            by = c("year", "area"),
-            wts = weights(.x[["survey.design"]]),
-            draw = FALSE
+# Figure 3: adjusted predicted probabilities with 95% CIs (Model 2)
+pred_data <- as.data.frame(pred_area_year) |>
+    mutate(year = as.numeric(as.character(year)))
+
+models_plot <- ggplot(
+    pred_data,
+    aes(
+        x = year,
+        y = estimate,
+        ymin = conf.low,
+        ymax = conf.high,
+        color = area
+    )
+) +
+    geom_pointrange(
+        size = 0.5,
+        position = position_dodge(width = 0.3)
+    ) +
+    scale_color_manual(
+        values = c(
+            "Rural" = "#2ca02c",
+            "Urban" = "#e6550d"
         )
-
-        pred_data$year <- as.numeric(as.character(pred_data$year))
-
-        ggplot(
-            pred_data,
-            aes(
-                x = year,
-                y = estimate,
-                ymin = conf.low,
-                ymax = conf.high,
-                color = area
-            )
-        ) +
-            geom_pointrange(
-                size = 0.5,
-                position = position_dodge(width = 0.3)
-            ) +
-            scale_color_manual(
-                values = c(
-                    "Rural" = "#2ca02c",
-                    "Urban" = "#e6550d"
-                )
-            ) +
-            scale_x_continuous(
-                breaks = seq(from = 2014, to = 2023, by = 2)
-            ) +
-            labs(
-                title = paste("Model: ", parse_number(.y)),
-                y = "Predicted Probability",
-                x = "Year",
-                color = "Area"
-            ) +
-            theme_bw() +
-            theme(legend.position = "none")
-    }
-)
-
-# Combine panels
-models_plot <- wrap_plots(predict_plts, ncol = 3) +
-    plot_layout(
-        guides = "collect",
-        axis_titles = "collect"
-    ) &
+    ) +
+    scale_x_continuous(
+        breaks = seq(from = 2014, to = 2023, by = 2)
+    ) +
+    labs(
+        y = "Predicted probability of food insecurity",
+        x = "Year",
+        color = "Area"
+    ) +
+    theme_bw() +
     theme(
         legend.position = "bottom",
         panel.grid.major = element_line(
@@ -1118,16 +1196,15 @@ models_plot <- wrap_plots(predict_plts, ncol = 3) +
             linetype = 2,
             linewidth = 0.2
         ),
-        strip.text = element_text(face = "bold"),
+        panel.grid.minor = element_blank(),
         text = element_text(family = "Segoe UI")
     )
-
 
 ggsave(
     filename = models_png,
     plot = models_plot,
-    width = 9,
-    height = 5,
+    width = 7,
+    height = 4.5,
     dpi = 600,
     device = ragg::agg_png
 )
